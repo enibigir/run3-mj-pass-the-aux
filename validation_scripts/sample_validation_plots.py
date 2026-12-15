@@ -49,7 +49,7 @@ ROOT.gROOT.SetBatch(True)
 ROOT.gStyle.SetOptStat(1111)
 
 GLUINO_PDGID = 1000021
-DEFAULT_REDIRECTOR = "root://cmsxrootd-site.fnal.gov/"
+DEFAULT_REDIRECTOR = "root://cms-xrd-global.cern.ch/" #root://cms-xrd-global.cern.ch/, root://cmsxrootd-site.fnal.gov/
 
 GENPART_FIELDS = ("pt", "eta", "phi", "mass",
                   "pdgId", "status", "statusFlags", "genPartIdxMother")
