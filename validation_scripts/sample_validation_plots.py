@@ -7,12 +7,24 @@
               uproot is absent. Slower, but zero extra dependencies.
   * "fwlite"  EDM AOD/MiniAOD, vector<reco::GenParticle> + vector<reco::GenJet>.
               Requires cmsenv.
+
+Input is one ROOT file, or a text file listing many (one per line):
+
+  nano_validation_plots.py sample.root
+  nano_validation_plots.py --file-list files.txt [--redirector root://host/]
+
+/store/... entries in the list are read through the redirector.
+
+--tag M1000 adds _M1000 to the output names; compare_samples.py overlays tags.
 """
 
 import argparse
+import copy
+import importlib.util
 import itertools
 import math
 import os
+import re
 import sys
 
 import ROOT
@@ -37,6 +49,7 @@ ROOT.gROOT.SetBatch(True)
 ROOT.gStyle.SetOptStat(1111)
 
 GLUINO_PDGID = 1000021
+DEFAULT_REDIRECTOR = "root://cmsxrootd-site.fnal.gov/"
 
 GENPART_FIELDS = ("pt", "eta", "phi", "mass",
                   "pdgId", "status", "statusFlags", "genPartIdxMother")
@@ -249,16 +262,23 @@ def has_status_flags(gp):
         return False
 
 
+def _cpp_address(obj):
+    """Address of the C++ object behind a PyROOT proxy."""
+    try:
+        return int(ROOT.addressof(obj))
+    except AttributeError:          # older PyROOT only has AddressOf()
+        return int(ROOT.AddressOf(obj)[0])
+
+
 def _particle_key(gp):
-    """Stable identity for cycle detection across both object models."""
-    try:
+    """Stable identity within one event, across both object models.
+
+    EDM particles use the C++ address, not id(): PyROOT proxies are temporary,
+    and Python can hand a freed proxy's id() to a different particle.
+    """
+    if isinstance(gp, FlatGenParticle):
         return ("flat", gp.idx)
-    except AttributeError:
-        pass
-    try:
-        return ("fw", gp.key().key())
-    except Exception:
-        return ("fw", id(gp))
+    return ("fw", _cpp_address(gp))
 
 
 def find_last_copy(gp, use_flags=True):
@@ -374,15 +394,43 @@ def invariant_mass(particles):
     return math.sqrt(m2) if m2 > 0.0 else 0.0
 
 
+def has_copy_daughter(gp):
+    """True if gp has a same-pdgId daughter, i.e. it is not the last copy."""
+    pdgid = gp.pdgId()
+    for i in range(gp.numberOfDaughters()):
+        d = gp.daughter(i)
+        if d is not None and d.pdgId() == pdgid:
+            return True
+    return False
+
+
+def flat_has_copy_daughter(pdg, mother, nper, offs):
+    """Vectorized has_copy_daughter() over one chunk of flattened arrays."""
+    mother = mother.astype(np.int64)
+    start = np.repeat(offs[:-1], nper)
+    own = np.arange(len(pdg), dtype=np.int64) - start
+    linked = np.flatnonzero((mother >= 0) & (mother < np.repeat(nper, nper))
+                            & (mother != own))
+    target = mother[linked] + start[linked]
+    out = np.zeros(len(pdg), dtype=bool)
+    out[target[pdg[target] == pdg[linked]]] = True
+    return out
+
+
+def check_flagless_selector(selector):
+    """Only 'lastcopy' can be reconstructed from the mother/daughter links."""
+    if selector not in ("lastcopy", "status"):
+        raise SystemExit("--selector %s needs statusFlags; without them use "
+                         "--selector lastcopy or --selector status." % selector)
+
+
 def passes_selector(gp, selector, status, use_flags=True):
     if selector == "status":
         return gp.status() == status
     if not use_flags:
-        return True
-    try:
-        return bool(getattr(gp.statusFlags(), SELECTOR_METHODS[selector])())
-    except Exception:
-        return True
+        check_flagless_selector(selector)
+        return not has_copy_daughter(gp)
+    return bool(getattr(gp.statusFlags(), SELECTOR_METHODS[selector])())
 
 
 def print_all_getters(obj):
@@ -450,15 +498,23 @@ def detect_backend(path, requested, quiet=False):
     flat = any(n == "nGenPart" or n.startswith("GenPart_") for n in names)
     edm = any("reco" in n and "_" in n and n.endswith(".") for n in names)
 
+    # uproot needs a plugin for root:// URLs; ROOT itself does not
+    no_xrootd = (HAVE_UPROOT and path.startswith("root://")
+                 and importlib.util.find_spec("fsspec_xrootd") is None)
+    flat_backend = "uproot" if HAVE_UPROOT and not no_xrootd else "pyroot"
+
     if flat:
-        chosen = "uproot" if HAVE_UPROOT else "pyroot"
+        chosen = flat_backend
+        if no_xrootd and not quiet:
+            print("[info] uproot cannot read root:// without fsspec-xrootd -> "
+                  "slow PyROOT reader. pip install fsspec-xrootd")
         if not HAVE_UPROOT and not quiet:
             print("[info] flat TTree detected but uproot is missing -> slow "
                   "PyROOT reader. pip install uproot awkward numpy")
     elif edm or not names:
         chosen = "fwlite"
     else:
-        chosen = "uproot" if HAVE_UPROOT else "pyroot"
+        chosen = flat_backend
 
     if not quiet:
         print("[info] backend auto-detected: %s" % chosen)
@@ -501,22 +557,31 @@ def iter_events_uproot(args):
 
     print("Total events in file: %d" % tree.num_entries)
     n_seen = 0
-    done = False
+    entry_stop = args.max_events if args.max_events > 0 else None
 
-    for chunk in tree.iterate(branches, step_size=args.step_size, library="ak"):
-        if done:
-            break
-
+    for chunk in tree.iterate(branches, step_size=args.step_size,
+                              entry_stop=entry_stop, library="ak"):
         pdg = chunk["GenPart_pdgId"]
         flags = chunk["GenPart_statusFlags"]
         ptj = chunk["GenPart_pt"]
         etaj = chunk["GenPart_eta"]
 
+        nper = ak.to_numpy(ak.num(ptj))
+        offs = np.concatenate([[0], np.cumsum(nper)]).astype(np.int64)
+
+        # one flatten per branch per chunk; per-event slices are numpy views
+        cols = {f: ak.to_numpy(ak.flatten(chunk["GenPart_%s" % f]))
+                for f in GENPART_FIELDS}
+
         # whole-chunk gluino mask -- replaces the per-event Python pre-scan
         mask = (pdg == GLUINO_PDGID) & (ptj > args.gluino_pt_min) \
-            & (abs(etaj) < args.jet_eta_max)
+            & (abs(etaj) < args.gluino_eta_max)
         if args.selector == "status":
             sel_mask = mask & (chunk["GenPart_status"] == args.status)
+        elif args.no_status_flags:
+            has_copy = flat_has_copy_daughter(
+                cols["pdgId"], cols["genPartIdxMother"], nper, offs)
+            sel_mask = mask & ak.unflatten(~has_copy, nper)
         else:
             bit = SELECTOR_BITS[args.selector]
             sel_mask = mask & (((flags >> bit) & 1) == 1)
@@ -525,19 +590,12 @@ def iter_events_uproot(args):
         counts_sel = ak.to_numpy(ak.sum(sel_mask, axis=1))
         keep = counts_all > 0
 
-        nper = ak.to_numpy(ak.num(ptj))
-        offs = np.concatenate([[0], np.cumsum(nper)]).astype(np.int64)
-
         if args.check_counts and "nGenPart" in chunk.fields:
             declared = ak.to_numpy(chunk["nGenPart"])
             bad = int(np.sum(declared != nper))
             if bad:
                 print("[warn] nGenPart disagrees with array length in %d "
                       "event(s) of this chunk" % bad)
-
-        # one flatten per branch per chunk; per-event slices are numpy views
-        cols = {f: ak.to_numpy(ak.flatten(chunk["GenPart_%s" % f]))
-                for f in GENPART_FIELDS}
 
         if jet_prefix:
             jnper = ak.to_numpy(ak.num(chunk["%s_pt" % jet_prefix]))
@@ -551,9 +609,6 @@ def iter_events_uproot(args):
         sel_offs = np.concatenate([[0], np.cumsum(sel_counts)]).astype(np.int64)
 
         for i in range(len(nper)):
-            if args.max_events > 0 and n_seen >= args.max_events:
-                done = True
-                break
             n_seen += 1
 
             jets = []
@@ -562,9 +617,6 @@ def iter_events_uproot(args):
                 jets = [FlatJet(jcols["pt"][a + k], jcols["eta"][a + k],
                                 jcols["phi"][a + k], jcols["mass"][a + k])
                         for k in range(b - a)]
-
-            if not keep[i] and not jets:
-                continue
 
             gluinos = []
             if keep[i]:
@@ -599,6 +651,25 @@ def iter_events_pyroot(args):
     n_entries = tree.GetEntries()
     print("Total events in file: %d" % n_entries)
 
+    # Read only what is used: GetEntry() otherwise unpacks every branch. Array
+    # branches also need their length branch, whatever it is called.
+    wanted = ["nGenPart"] + ["GenPart_%s" % fl for fl in GENPART_FIELDS]
+    if jet_prefix:
+        wanted += ["n%s" % jet_prefix]
+        wanted += ["%s_%s" % (jet_prefix, fl) for fl in jet_fields]
+    enabled = set()
+    for name in wanted:
+        if name not in names:
+            continue
+        enabled.add(name)
+        for leaf in tree.GetBranch(name).GetListOfLeaves():
+            counter = leaf.GetLeafCount()
+            if counter:
+                enabled.add(counter.GetBranch().GetName())
+    tree.SetBranchStatus("*", 0)
+    for name in enabled:
+        tree.SetBranchStatus(name, 1)
+
     limit = n_entries if args.max_events < 0 else min(n_entries, args.max_events)
 
     for i in range(limit):
@@ -614,12 +685,12 @@ def iter_events_pyroot(args):
         pt_buf = getattr(tree, "GenPart_pt")
         eta_buf = getattr(tree, "GenPart_eta")
 
-        # pre-scan: most events have no gluino, so bail before building
-        # anything at all
+        # pre-scan: most events have no gluino, so skip building GenPart
+        # columns for them (the event itself is still yielded)
         hits = [k for k in range(n)
                 if int(pdg_buf[k]) == GLUINO_PDGID
                 and float(pt_buf[k]) > args.gluino_pt_min
-                and abs(float(eta_buf[k])) < args.jet_eta_max]
+                and abs(float(eta_buf[k])) < args.gluino_eta_max]
 
         jets = []
         if jet_prefix:
@@ -630,19 +701,18 @@ def iter_events_pyroot(args):
             jets = [FlatJet(jb["pt"][k], jb["eta"][k], jb["phi"][k], jb["mass"][k])
                     for k in range(njet)]
 
-        if not hits and not jets:
-            continue
-
         gluinos = []
         n_sel = 0
         if hits:
-            # list(buf[:n]) copies at C level. The copy is deliberate: PyROOT
+            # Index element by element: slicing a PyROOT buffer (buf[:n]) can
+            # return raw bytes. The copy is deliberate: PyROOT
             # hands back the branch's internal buffer, which GetEntry()
             # overwrites in place, so holding the reference across events
             # silently yields the NEXT event's values.
             cols = {}
             for fld in GENPART_FIELDS:
-                cols[fld] = list(getattr(tree, "GenPart_%s" % fld)[:n])
+                buf = getattr(tree, "GenPart_%s" % fld)
+                cols[fld] = [buf[k] for k in range(n)]
             fev = FlatGenEvent(*(cols[fld] for fld in GENPART_FIELDS))
 
             for k in hits:
@@ -682,6 +752,14 @@ def iter_events_fwlite(args):
 
     use_flags = not args.no_status_flags
     probed = False
+    warned = set()
+
+    def warn_missing(kind, option, label, hint):
+        if kind not in warned:
+            warned.add(kind)
+            print("[warn] no %s collection '%s' (first missing in event %d) -> "
+                  "those plots will be empty or incomplete. Check %s; MiniAOD "
+                  "usually needs '%s'." % (kind, label, i, option, hint))
 
     for i, event in enumerate(events):
         if args.max_events > 0 and i >= args.max_events:
@@ -689,8 +767,11 @@ def iter_events_fwlite(args):
 
         jets = []
         event.getByLabel(args.label, jetHandle)
-        if jetHandle.isValid():
+        has_jets = jetHandle.isValid()
+        if has_jets:
             jets = [j for j in jetHandle.product()]
+        else:
+            warn_missing("jet", "--label/--type", args.label, "slimmedGenJets")
 
         gluinos = []
         n_all = n_sel = 0
@@ -708,17 +789,42 @@ def iter_events_fwlite(args):
             cands = [gp for gp in gps
                      if gp.pdgId() == GLUINO_PDGID
                      and gp.pt() > args.gluino_pt_min
-                     and abs(gp.eta()) < args.jet_eta_max]
+                     and abs(gp.eta()) < args.gluino_eta_max]
             n_all = len(cands)
             gluinos = [gp for gp in cands
                        if passes_selector(gp, args.selector, args.status, use_flags)]
             n_sel = len(gluinos)
+        else:
+            warn_missing("GenParticle", "--genparticle-label",
+                         args.genparticle_label, "prunedGenParticles")
 
         yield EventView(i, jets, gluinos, n_all, n_sel,
-                        genparticles=None, has_jets=True)
+                        genparticles=None, has_jets=has_jets)
 
 
 def iter_events(args, backend):
+    """Events of every input file in turn; --max-events is a global limit.
+
+    EventView.index restarts at 0 in each file.
+    """
+    n_files = len(args.infiles)
+    n_seen = 0
+    for i, path in enumerate(args.infiles, start=1):
+        file_args = copy.copy(args)
+        file_args.infile = path
+        if args.max_events > 0:
+            file_args.max_events = args.max_events - n_seen
+            if file_args.max_events <= 0:
+                return
+        if n_files > 1:
+            print("Opening file %d/%d: %s" % (i, n_files, path), flush=True)
+        for ev in iter_file_events(file_args, backend):
+            n_seen += 1
+            yield ev
+
+
+def iter_file_events(args, backend):
+    """Events of the single file args.infile."""
     if backend == "uproot":
         if not HAVE_UPROOT:
             raise SystemExit("uproot not installed. pip install uproot awkward "
@@ -735,10 +841,101 @@ def iter_events(args, backend):
 # CLI
 # ---------------------------------------------------------------------------
 
+def parse_step_size(text):
+    """Digits -> int (events per chunk); anything else -> uproot size string."""
+    try:
+        n = int(text)
+    except ValueError:
+        return text
+    if n <= 0:
+        raise argparse.ArgumentTypeError("step size must be positive")
+    return n
+
+
+def same_file(a, b):
+    if os.path.exists(a) and os.path.exists(b):
+        return os.path.samefile(a, b)
+    return os.path.realpath(a) == os.path.realpath(b)
+
+
+def resolve_outputs(args):
+    """Fill in --root-out and refuse any output that would clobber a file in use."""
+    if args.tag:
+        stem, ext = os.path.splitext(args.out)
+        args.out = "%s_%s%s" % (stem, args.tag, ext or ".png")
+    if args.root_out is None:
+        args.root_out = os.path.splitext(args.out)[0] + "_hists.root"
+    inputs = args.infiles + ([args.file_list] if args.file_list else [])
+    for option, path in (("--out", args.out), ("--root-out", args.root_out)):
+        for infile in inputs:
+            if same_file(path, infile):
+                raise SystemExit("%s (%s) would overwrite the input file %s."
+                                 % (option, path, infile))
+    if same_file(args.out, args.root_out):
+        raise SystemExit("--out and --root-out are the same file: %s" % args.out)
+
+
+def parse_tag(text):
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", text):
+        raise argparse.ArgumentTypeError(
+            "use only letters, digits, '.', '_' and '-'")
+    return text
+
+
+def add_redirector(path, redirector):
+    """Prefix a /store/... name; URLs and other local paths are unchanged."""
+    if redirector and path.startswith("/store/"):
+        return redirector.rstrip("/") + "/" + path      # root://host//store/...
+    return path
+
+
+def clean_line(line):
+    """Strip whitespace and invisible characters.
+
+    Editors and copy-paste can leave a BOM or zero-width space, which would
+    hide a leading '#'.
+    """
+    return re.sub("[\ufeff\u200b-\u200f\u2060]", "", line).strip()
+
+
+def read_file_list(list_path, redirector):
+    """Input files from a text file: one per line, '#' lines are comments."""
+    try:
+        with open(list_path, encoding="utf-8") as f:
+            lines = [clean_line(line) for line in f]
+    except (OSError, UnicodeDecodeError) as e:
+        raise SystemExit("could not read --file-list %s: %s" % (list_path, e))
+    files = [add_redirector(line, redirector) for line in lines
+             if line and not line.startswith("#")]
+
+    # report commented-out files, but not ordinary comments
+    commented = [line.lstrip("# \t") for line in lines if line.startswith("#")]
+    skipped = [c for c in commented if re.match(r"\S+\.root(\s|$)", c)]
+    if skipped:
+        print("Skipped %d commented file(s) in %s:" % (len(skipped), list_path))
+        for name in skipped:
+            print("  %s" % name)
+
+    if not files:
+        raise SystemExit("no input files in --file-list %s" % list_path)
+    unique = list(dict.fromkeys(files))
+    if len(unique) < len(files):
+        print("[warn] ignoring %d duplicate entries in %s"
+              % (len(files) - len(unique), list_path))
+    return unique
+
+
 def get_args():
     p = argparse.ArgumentParser(
         description="Gluino / jet validation plots (flat TTree or EDM)")
-    p.add_argument("infile", help="Path to the input ROOT file")
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("infile", nargs="?", help="Path to one input ROOT file")
+    source.add_argument("--file-list", metavar="TXT",
+                        help="Text file with one ROOT file per line. All files "
+                             "must have the same format.")
+    p.add_argument("--redirector", default=DEFAULT_REDIRECTOR,
+                   help="XRootD redirector for /store/... entries of "
+                        "--file-list (default: %(default)s)")
 
     p.add_argument("--backend", default="auto",
                    choices=["auto", "uproot", "pyroot", "fwlite"],
@@ -770,27 +967,42 @@ def get_args():
     p.add_argument("--status", type=int, default=22,
                    help="Required status when --selector status (default 22)")
     p.add_argument("--no-status-flags", action="store_true",
-                   help="Ignore statusFlags and use tree walking instead.")
+                   help="Ignore statusFlags and use tree walking instead "
+                        "(--selector lastcopy or status only).")
 
     p.add_argument("--max-events", type=int, default=-1,
-                   help="Stop after N events (-1 = all)")
-    p.add_argument("--step-size", default="100 MB",
-                   help="uproot chunk size. A STRING is bytes; a bare int is "
-                        "a number of events (default '100 MB').")
+                   help="Stop after N events in total, over all files (-1 = all)")
+    p.add_argument("--step-size", default="100 MB", type=parse_step_size,
+                   help="uproot chunk size: a memory size such as '100 MB', or "
+                        "a bare number of events (default '100 MB').")
     p.add_argument("--check-counts", action="store_true",
                    help="Cross-check nGenPart against the array lengths.")
 
     p.add_argument("--jet-pt-min", type=float, default=20.0)
     p.add_argument("--jet-eta-max", type=float, default=2.4)
     p.add_argument("--gluino-pt-min", type=float, default=20.0)
+    p.add_argument("--gluino-eta-max", type=float, default=float("inf"),
+                   help="Gluino |eta| cut (default: no cut)")
 
     p.add_argument("--out", default="sample_validation_plots.pdf",
                    help="Output plot filename")
+    p.add_argument("--tag", type=parse_tag, default=None,
+                   help="Label appended to the output names, e.g. M1000 -> "
+                        "sample_validation_plots_M1000.pdf and "
+                        "sample_validation_plots_M1000_hists.root. An explicit "
+                        "--root-out is used exactly as given.")
     p.add_argument("--root-out", default=None,
-                   help="Histogram .root file (default: --out with .root)")
+                   help="Histogram .root file (default: <--out stem>_hists.root)")
     p.add_argument("--plots-per-canvas", type=int, default=1,
                    help="Histograms per canvas/page (default 1)")
-    return p.parse_args()
+    args = p.parse_args()
+
+    if args.file_list:
+        args.infiles = read_file_list(args.file_list, args.redirector)
+    else:
+        args.infiles = [args.infile]
+    args.infile = args.infiles[0]       # used to detect format and branches
+    return args
 
 
 # ---------------------------------------------------------------------------
@@ -879,7 +1091,7 @@ def mode_dump_decay(args, backend):
                 pass
 
             last = find_last_copy(gp, use_flags)
-            if last is not gp and last.idx != getattr(gp, "idx", None):
+            if _particle_key(last) != _particle_key(gp):
                 print("    -> last copy: pt=%.1f status=%d"
                       % (last.pt(), last.status()))
 
@@ -914,6 +1126,22 @@ def mode_dump_decay(args, backend):
 # drawing
 # ---------------------------------------------------------------------------
 
+JET_HISTS = {"njets", "pt", "eta", "phi", "mass", "energy", "nconst", "ndaugh",
+             "ht", "m3j", "m3j_diff"}
+
+
+def cut_label(key, args):
+    """The cuts that actually apply to histogram `key`."""
+    if key in JET_HISTS:
+        return "jet p_{T} > %g, |#eta| < %g" % (args.jet_pt_min, args.jet_eta_max)
+    txt = "#tilde{g} p_{T} > %g" % args.gluino_pt_min
+    if math.isfinite(args.gluino_eta_max):
+        txt += ", |#eta| < %g" % args.gluino_eta_max
+    if key != "ngluino":            # ngluino is counted before the selector
+        txt += ", %s" % args.selector
+    return txt
+
+
 def draw_all(hists, args, order):
     order = [k for k in order if k in hists]
     draw_opts = {"ngluino_vs_status": "COLZ"}
@@ -947,10 +1175,7 @@ def draw_all(hists, args, order):
             lab.SetNDC(True)
             lab.SetTextSize(0.040)
             lab.SetTextFont(42)
-            txt = "p_{T} > %.0f, |#eta| < %.1f" % (args.jet_pt_min, args.jet_eta_max)
-            if key in ("ngluino_sx", "gluino_ndaughters", "gluino_dau_mass"):
-                txt += ", %s" % args.selector
-            lab.DrawLatex(0.12, 0.92, txt)
+            lab.DrawLatex(0.12, 0.92, cut_label(key, args))
             ROOT.SetOwnership(lab, False)   # else GC'd before Print()
 
         if is_pdf and len(chunks) > 1:
@@ -963,8 +1188,8 @@ def draw_all(hists, args, order):
         elif len(chunks) == 1:
             c.SaveAs(args.out)
         else:
-            base, ext = (args.out.rsplit(".", 1) + ["png"])[:2]
-            c.SaveAs("%s_%s.%s" % (base, "_".join(keys), ext))
+            base, ext = os.path.splitext(args.out)
+            c.SaveAs("%s_%s%s" % (base, "_".join(keys), ext or ".png"))
 
     print("Saved plots to %s (%d page(s), %d plots/canvas)"
           % (args.out, len(chunks), n_per))
@@ -976,11 +1201,17 @@ def draw_all(hists, args, order):
 
 def main():
     args = get_args()
-    print("Opening file: %s" % args.infile)
+    if args.file_list:
+        print("Input: %d file(s) from %s" % (len(args.infiles), args.file_list))
+    else:
+        print("Opening file: %s" % args.infile)
 
     if args.branches:
         mode_branches(args)
         return
+
+    if args.no_status_flags:
+        check_flagless_selector(args.selector)
 
     backend = detect_backend(args.infile, args.backend)
 
@@ -994,6 +1225,8 @@ def main():
     if args.dump_gluino_decay:
         mode_dump_decay(args, backend)
         return
+
+    resolve_outputs(args)           # before the event loop, so it fails fast
 
     names = set(list_branches(args.infile))
     with_jets = (backend == "fwlite") or \
@@ -1078,12 +1311,11 @@ def main():
              "gluino_ndaughters", "gluino_dau_mass", "dau_pdgid", "flagbits"]
     draw_all(hists, args, order)
 
-    root_out = args.root_out or (args.out.rsplit(".", 1)[0] + ".root")
-    fout = ROOT.TFile(root_out, "RECREATE")
+    fout = ROOT.TFile(args.root_out, "RECREATE")
     for h in hists.values():
         h.Write()
     fout.Close()
-    print("Saved histograms to %s" % root_out)
+    print("Saved histograms to %s" % args.root_out)
 
 
 if __name__ == "__main__": main()
