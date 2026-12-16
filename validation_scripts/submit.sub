@@ -1,20 +1,22 @@
 # One job per file list in filelists/. Works at FNAL LPC and CERN LXPLUS.
 #
 #   mkdir -p results logs
-#
-# LPC (the defaults below):
 #   voms-proxy-init -voms cms -valid 192:00 -out ~/x509up
+#
+# LXPLUS (the defaults below):
 #   condor_submit submit.sub
 #
-# LXPLUS:
-#   voms-proxy-init -voms cms -valid 192:00 -out ~/private/x509up
-#   condor_submit REDIRECTOR=root://cms-xrd-global.cern.ch/ PROXY_FILE=$HOME/private/x509up submit.sub
+# LPC:
+#   condor_submit REDIRECTOR=root://cmsxrootd-site.fnal.gov/ submit.sub
+#
+# If proxy file != ~/x509up
+#   condor_submit PROXY_FILE=<path-to-proxy> submit.sub
 #
 # One list only: add LISTS=filelists/Signal_M-3000.txt before submit.sub
 
 # Defaults, used only for values not given on the command line.
 if ! defined REDIRECTOR
-  REDIRECTOR = root://cmsxrootd-site.fnal.gov/
+  REDIRECTOR = root://cms-xrd-global.cern.ch/
 endif
 # Full path of the grid proxy. Not in /tmp: HTCondor may not see it.
 if ! defined PROXY_FILE
