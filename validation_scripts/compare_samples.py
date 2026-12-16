@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Overlay the histograms that nano_validation_plots.py wrote for several tags.
+"""Overlay the histograms that sample_validation_plots.py wrote for several tags.
 
-  nano_validation_plots.py m1000.root --tag M1000
-  nano_validation_plots.py m2000.root --tag M2000
+  sample_validation_plots.py m1000.root --tag M1000
+  sample_validation_plots.py m2000.root --tag M2000
   compare_samples.py M1000 M2000
 
 A tag is read from <base>_<tag>_hists.root. Use LABEL=file.root for a file with

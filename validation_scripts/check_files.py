@@ -7,7 +7,7 @@
 A file is OK if it opens, was closed properly when written, and has an 'Events'
 tree. Event data is not read, so damage inside a file can go unnoticed.
 
-Keep this next to nano_validation_plots.py: the list and redirector rules are
+Keep this next to sample_validation_plots.py: the list and redirector rules are
 shared. Exit code is 1 if any file is bad.
 """
 
@@ -99,7 +99,7 @@ def main():
         check_one(sys.argv[2])
         return 0
 
-    import nano_validation_plots as nvp
+    import sample_validation_plots as nvp
 
     p = argparse.ArgumentParser(
         description="Check that the ROOT files in a list can be opened")

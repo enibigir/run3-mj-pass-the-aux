@@ -2,17 +2,18 @@
 # Runs one file list inside an HTCondor job (LPC and LXPLUS).
 # Called by submit.sub:
 #
-#   run_condor.sh TAG REDIRECTOR PROXY_FILENAME
+#   run_condor.sh TAG REDIRECTOR PROXY_FILE
 #
+# PROXY_FILE is the path on the submit machine; only its file name is used here.
 # TAG.txt, the proxy and the two Python scripts are in the job's start folder.
 
 TAG=$1
 REDIRECTOR=$2
-PROXY=$3
+PROXY=$(basename "$3")
 VIEW=/cvmfs/sft.cern.ch/lcg/views/LCG_108/x86_64-el9-gcc13-opt/setup.sh
 
 if [ $# -ne 3 ]; then
-    echo "usage: run_condor.sh TAG REDIRECTOR PROXY_FILENAME" >&2
+    echo "usage: run_condor.sh TAG REDIRECTOR PROXY_FILE" >&2
     exit 2
 fi
 

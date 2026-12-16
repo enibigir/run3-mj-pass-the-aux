@@ -8,7 +8,7 @@
 #
 # LXPLUS:
 #   voms-proxy-init -voms cms -valid 192:00 -out ~/private/x509up
-#   condor_submit REDIRECTOR=root://cms-xrd-global.cern.ch/ PROXY_DIR=$HOME/private submit.sub
+#   condor_submit REDIRECTOR=root://cms-xrd-global.cern.ch/ PROXY_FILE=$HOME/private/x509up submit.sub
 #
 # One list only: add LISTS=filelists/Signal_M-3000.txt before submit.sub
 
@@ -16,12 +16,9 @@
 if ! defined REDIRECTOR
   REDIRECTOR = root://cmsxrootd-site.fnal.gov/
 endif
-# Folder of the grid proxy. Not /tmp: HTCondor may not see it.
-if ! defined PROXY_DIR
-  PROXY_DIR = $ENV(HOME)
-endif
-if ! defined PROXY_NAME
-  PROXY_NAME = x509up
+# Full path of the grid proxy. Not in /tmp: HTCondor may not see it.
+if ! defined PROXY_FILE
+  PROXY_FILE = $ENV(HOME)/x509up
 endif
 if ! defined LISTS
   LISTS = filelists/*.txt
@@ -32,11 +29,11 @@ OUT         = sample_validation_plots_$Fn(LIST)
 universe    = vanilla
 executable  = run_condor.sh
 # $Fn(LIST) is the list's name without folder or .txt, e.g. Signal_M-1000
-arguments   = $Fn(LIST) $(REDIRECTOR) $(PROXY_NAME)
+arguments   = $Fn(LIST) $(REDIRECTOR) $(PROXY_FILE)
 
 should_transfer_files   = YES
 when_to_transfer_output = ON_EXIT
-transfer_input_files    = nano_validation_plots.py, check_files.py, $(LIST), $(PROXY_DIR)/$(PROXY_NAME)
+transfer_input_files    = sample_validation_plots.py, check_files.py, $(LIST), $(PROXY_FILE)
 
 # transfer_output_files is left out on purpose: run_condor.sh leaves only the
 # results in the start folder, and a failed job then still returns its logs
