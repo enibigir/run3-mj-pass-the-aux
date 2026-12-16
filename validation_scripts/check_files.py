@@ -18,6 +18,8 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 RESULT = "CHECK_RESULT "
+DEFAULT_TIMEOUT = 60.0      # seconds per file
+DEFAULT_JOBS = 4
 
 
 def check_one(path):
@@ -65,6 +67,22 @@ def run_check(path, timeout):
         p.returncode, ": " + err[-1] if err else "")
 
 
+def check_all(files, timeout=DEFAULT_TIMEOUT, jobs=DEFAULT_JOBS, show_ok=True):
+    """Check files in parallel, printing results as they come: {bad path: why}."""
+    bad = {}
+    with ThreadPoolExecutor(jobs) as pool:
+        futures = {pool.submit(run_check, path, timeout): path for path in files}
+        for n, future in enumerate(as_completed(futures), start=1):
+            path = futures[future]
+            ok, message = future.result()
+            if not ok:
+                bad[path] = message
+            if show_ok or not ok:
+                print("[%d/%d] %-4s %s  (%s)" % (
+                    n, len(files), "OK" if ok else "BAD", path, message), flush=True)
+    return bad
+
+
 def write_list(args, bad, nvp):
     """Copy the list with the bad files commented out."""
     with open(args.file_list, encoding="utf-8") as f:
@@ -90,9 +108,9 @@ def main():
     p.add_argument("--redirector", default=nvp.DEFAULT_REDIRECTOR,
                    help="XRootD redirector for /store/... entries "
                         "(default: %(default)s)")
-    p.add_argument("--timeout", type=float, default=60.0,
+    p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
                    help="Seconds to wait for each file (default: %(default)g)")
-    p.add_argument("--jobs", type=int, default=4,
+    p.add_argument("--jobs", type=int, default=DEFAULT_JOBS,
                    help="Files to check at the same time (default: %(default)s)")
     p.add_argument("--write-list", metavar="TXT",
                    help="Write a copy of the list with bad files commented out")
@@ -105,16 +123,7 @@ def main():
     files = nvp.read_file_list(args.file_list, args.redirector)
     print("Checking %d file(s) from %s" % (len(files), args.file_list), flush=True)
 
-    bad = {}
-    with ThreadPoolExecutor(args.jobs) as pool:
-        jobs = {pool.submit(run_check, path, args.timeout): path for path in files}
-        for n, job in enumerate(as_completed(jobs), start=1):
-            path = jobs[job]
-            ok, message = job.result()
-            if not ok:
-                bad[path] = message
-            print("[%d/%d] %-4s %s  (%s)" % (n, len(files), "OK" if ok else "BAD",
-                                            path, message), flush=True)
+    bad = check_all(files, args.timeout, args.jobs)
 
     print("\n%d OK, %d bad" % (len(files) - len(bad), len(bad)))
     if bad:

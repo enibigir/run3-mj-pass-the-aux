@@ -673,7 +673,8 @@ def iter_events_pyroot(args):
     limit = n_entries if args.max_events < 0 else min(n_entries, args.max_events)
 
     for i in range(limit):
-        tree.GetEntry(i)
+        if tree.GetEntry(i) < 0:    # ROOT only prints; the buffers are stale
+            raise OSError("I/O error reading entry %d of %s" % (i, args.infile))
         n = int(getattr(tree, "nGenPart"))
 
         # Hoist the getattr OUT of the comprehension. The slow version did
@@ -818,9 +819,20 @@ def iter_events(args, backend):
                 return
         if n_files > 1:
             print("Opening file %d/%d: %s" % (i, n_files, path), flush=True)
-        for ev in iter_file_events(file_args, backend):
-            n_seen += 1
-            yield ev
+        n_before = n_seen
+        try:
+            for ev in iter_file_events(file_args, backend):
+                n_seen += 1
+                yield ev
+        except Exception as e:
+            if not args.skip_bad_files:
+                raise
+            why = "failed after %d events, which are kept (%s: %s)" % (
+                n_seen - n_before, type(e).__name__, str(e).strip().split("\n")[0])
+            print("[warn] %s %s" % (path, why), flush=True)
+            args.bad_files[path] = why
+            if n_seen > n_before:
+                args.partly_read.add(path)
 
 
 def iter_file_events(args, backend):
@@ -865,11 +877,16 @@ def resolve_outputs(args):
         args.out = "%s_%s%s" % (stem, args.tag, ext or ".png")
     if args.root_out is None:
         args.root_out = os.path.splitext(args.out)[0] + "_hists.root"
-    inputs = args.infiles + ([args.file_list] if args.file_list else [])
-    for option, path in (("--out", args.out), ("--root-out", args.root_out)):
+    outputs = [("--out", args.out), ("--root-out", args.root_out)]
+    if args.skip_bad_files:
+        args.skipped_out = os.path.splitext(args.out)[0] + "_skipped.txt"
+        outputs.append(("the list of skipped files", args.skipped_out))
+    inputs = args.all_infiles + ([args.file_list] if args.file_list else [])
+    for option, path in outputs:
         for infile in inputs:
             if same_file(path, infile):
-                raise SystemExit("%s (%s) would overwrite the input file %s."
+                raise SystemExit("%s (%s) would overwrite the input file %s. "
+                                 "Use another --out or --tag."
                                  % (option, path, infile))
     if same_file(args.out, args.root_out):
         raise SystemExit("--out and --root-out are the same file: %s" % args.out)
@@ -925,6 +942,52 @@ def read_file_list(list_path, redirector):
     return unique
 
 
+def write_skipped(args):
+    """Write the skipped files as a list that --file-list can read again.
+
+    Always written with --skip-bad-files, even if nothing was skipped. Partly
+    read files are commented out: some of their events are already in the
+    histograms, so reading them again would count those twice.
+    """
+    prefix = args.redirector.rstrip("/") + "/"
+    with open(args.skipped_out, "w", encoding="utf-8") as f:
+        f.write("# %d of %d input files skipped or only partly read\n"
+                % (len(args.bad_files), len(args.all_infiles)))
+        for path in args.all_infiles:
+            if path not in args.bad_files:
+                continue
+            name = path
+            if args.file_list and path.startswith(prefix + "/store/"):
+                name = path[len(prefix):]       # back to /store/...
+            partly = path in args.partly_read
+            f.write("# %s%s\n%s%s\n" % (
+                "PARTLY READ: " if partly else "",
+                " ".join(args.bad_files[path].split()),
+                "#" if partly else "", name))
+    print("Saved list of skipped files to %s" % args.skipped_out)
+
+
+def drop_bad_files(args):
+    """--skip-bad-files: test every input first and keep only the good ones."""
+    try:
+        import check_files
+    except ImportError:
+        raise SystemExit("--skip-bad-files needs check_files.py in the same "
+                         "folder as this script")
+    print("Checking %d file(s) before the run..." % len(args.infiles), flush=True)
+    args.bad_files = check_files.check_all(args.infiles, show_ok=False)
+    args.infiles = [f for f in args.infiles if f not in args.bad_files]
+    if not args.infiles:
+        if not (args.branches or args.dump or args.dump_gluino_decay):
+            resolve_outputs(args)
+            write_skipped(args)
+        raise SystemExit("none of the input files can be read. Check your grid "
+                         "proxy and the redirector.")
+    args.infile = args.infiles[0]
+    print("%d file(s) OK, %d bad and skipped"
+          % (len(args.infiles), len(args.bad_files)))
+
+
 def get_args():
     p = argparse.ArgumentParser(
         description="Gluino / jet validation plots (flat TTree or EDM)")
@@ -936,6 +999,13 @@ def get_args():
     p.add_argument("--redirector", default=DEFAULT_REDIRECTOR,
                    help="XRootD redirector for /store/... entries of "
                         "--file-list (default: %(default)s)")
+
+    p.add_argument("--skip-bad-files", action="store_true",
+                   help="Check all files first and skip those that cannot be "
+                        "opened. A file that fails while being read is left "
+                        "at that point and the run goes on. The skipped files "
+                        "are listed in <--out stem>_skipped.txt. Without this "
+                        "option any bad file stops the run.")
 
     p.add_argument("--backend", default="auto",
                    choices=["auto", "uproot", "pyroot", "fwlite"],
@@ -1002,6 +1072,9 @@ def get_args():
     else:
         args.infiles = [args.infile]
     args.infile = args.infiles[0]       # used to detect format and branches
+    args.all_infiles = list(args.infiles)
+    args.bad_files = {}                 # path -> reason, for --skip-bad-files
+    args.partly_read = set()            # bad files with events already used
     return args
 
 
@@ -1206,6 +1279,9 @@ def main():
     else:
         print("Opening file: %s" % args.infile)
 
+    if args.skip_bad_files:
+        drop_bad_files(args)
+
     if args.branches:
         mode_branches(args)
         return
@@ -1304,6 +1380,14 @@ def main():
             print("  processed %d events..." % n_events, flush=True)
 
     print("Done. Processed %d events (backend=%s)." % (n_events, backend))
+    if args.bad_files:
+        print("[warn] %d of %d input file(s) skipped or only partly read:"
+              % (len(args.bad_files), len(args.all_infiles)))
+        for path in args.all_infiles:
+            if path in args.bad_files:
+                print("  %s" % path)
+    if args.skip_bad_files:
+        write_skipped(args)
 
     order = ["njets", "pt", "eta", "phi", "mass", "energy", "nconst", "ndaugh",
              "ht", "m3j", "m3j_diff", "ngluino", "ngluino_sx",
